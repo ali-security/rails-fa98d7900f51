@@ -1,0 +1,96 @@
+# Seal: Rails runs its test suite on Buildkite, not GitHub Actions. This
+# workflow runs the Action Pack suite on the fork, plus the Active Storage
+# proxy controller test that the session-cookie fixes touch, and builds the
+# actionpack gem the way tools/releaser does (gem build actionpack.gemspec).
+name: seal-build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      test-files:
+        description: "Space-separated test files relative to actionpack/ (empty runs the full suite)"
+        required: false
+        default: ""
+
+jobs:
+  actionpack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Rubies actionpack 7.1 supports whose official images still install:
+        # 2.7/3.0 only ship on bullseye, whose security archive now 404s.
+        ruby: ["3.1", "3.2", "3.3", "3.4"]
+        rack: [""]
+        # Upstream's Buildkite also runs Action Pack against rack 2 and rack 3.0
+        # (the Gemfile reads RACK; Bundler re-resolves rack/rack-session).
+        include:
+          - { ruby: "3.3", rack: "~> 2.0", testopts: "--exclude=/test_preserves_order_when_reading_from_cache_plus_rendering/" }
+          - { ruby: "3.3", rack: "~> 3.0.0" }
+          # testopts: tests that fail on unpatched v7.1.5.1 too, skipped on that leg only.
+          # On 3.1 the Firefox-capability DriverTest cases (remote.active-protocols 1 vs 3);
+          # on 3.4 the "block ... may be ignored" warnings these tests trip, which -w turns into errors;
+          # on rack 2 the collection-cache ordering test above.
+          - { ruby: "3.1", rack: "", testopts: "--exclude=/test_define_extra_capabilities_using_.*firefox/" }
+          - { ruby: "3.4", rack: "", testopts: "--exclude='/test_rendering_with_a_class_renderer$|test_singleton_resource_with_member_action$|test_singleton_resource_with_two_member_actions_with_same_method$/'" }
+    container: ruby:${{ matrix.ruby }}-bookworm
+    # mem_cache_store_test.rb skips itself without a memcached server.
+    services:
+      memcached:
+        image: memcached:1.6-alpine
+    env:
+      BUNDLE_WITHOUT: "db:job:cable:doc:rubocop:mdl:lint"
+      BUNDLE_JOBS: "4"
+      MEMCACHE_SERVERS: "memcached:11211"
+    steps:
+      - uses: actions/checkout@v4
+
+      # firefox-esr: the system-testing tests start a headless Firefox (selenium-manager fetches geckodriver).
+      - name: Install system dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends libvips42 imagemagick libsqlite3-dev libyaml-dev firefox-esr
+
+      - name: Bundle install
+        env:
+          RACK_REQ: ${{ matrix.rack }}
+        run: |
+          if [ -n "$RACK_REQ" ]; then echo "RACK=$RACK_REQ" >> "$GITHUB_ENV"; export RACK="$RACK_REQ"; fi
+          gem install bundler -v 2.3.22
+          bundle _2.3.22_ install
+
+      - name: Test Action Pack
+        working-directory: actionpack
+        env:
+          TEST_FILES: ${{ inputs.test-files }}
+          # rake hands TESTOPTS to sh, so a regexp with | or parentheses is single-quoted.
+          TESTOPTS: ${{ matrix.testopts }}
+        run: |
+          if [ -n "$TEST_FILES" ]; then
+            bundle _2.3.22_ exec ruby -w -Itest -e 'ARGV.each { |f| require File.expand_path(f) }' $TEST_FILES
+          else
+            bundle _2.3.22_ exec rake test
+          fi
+
+      # On 3.1 Bundler re-resolves away from Gemfile.lock and the Active
+      # Storage dummy app fails to boot (sprockets vs propshaft), so 3.2/3.3 only.
+      - name: Test Active Storage proxy controller
+        if: ${{ inputs.test-files == '' && matrix.ruby != '3.1' && matrix.rack == '' }}
+        working-directory: activestorage
+        run: bundle _2.3.22_ exec ruby -w -Itest -Iapp/controllers test/controllers/blobs/proxy_controller_test.rb
+
+      - name: Build gem
+        if: ${{ matrix.ruby == '3.3' && matrix.rack == '' }}
+        working-directory: actionpack
+        run: gem build actionpack.gemspec
+
+      - name: Upload gem
+        if: ${{ matrix.ruby == '3.3' && matrix.rack == '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: actionpack-gem
+          path: actionpack/actionpack-*.gem
+          if-no-files-found: error
